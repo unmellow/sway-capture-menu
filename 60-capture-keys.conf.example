@@ -1,0 +1,13 @@
+# Example keybinding for Sway
+# Place in ~/.config/sway/config.d/60-capture-keys.conf
+# then: swaymsg reload
+
+set $capture_menu capture-menu
+bindsym Print exec $capture_menu || swaymsg mode "Capture"
+
+# Optional fallback mode (define the Capture mode with the same single-key actions)
+# mode "Capture" {
+#   bindsym o exec grimshot copy output
+#   bindsym p exec grimshot copy area
+#   bindsym Escape mode "default"
+# }
