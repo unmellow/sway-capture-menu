@@ -359,7 +359,7 @@ def test_recording_releases_freeze_first(cm, env, monkeypatch):
         cm.session_presented(menu.generation)
         menu.chosen = "rec-screen"
     monkeypatch.setattr(cm, "Menu", make_menu_cls(cm, on_run=on_run, log=env.log))
-    monkeypatch.setattr(cm, "run_entry", lambda eid, dry: order.append(("run", eid)))
+    monkeypatch.setattr(cm, "run_entry", lambda eid, dry, output=None: order.append(("run", eid)))
     cm.run_session(args())
     assert order == ["lift", ("run", "rec-screen")]
 

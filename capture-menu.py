@@ -177,8 +177,11 @@ except (ImportError, ValueError):
     signal_add = GLib.unix_signal_add
 
 UPLOAD = 'curl -s -F "file=@-;filename=.png" https://x0.at/ | tee >(wl-copy) >(xargs notify-send)'
-SHOT_OUT = "grimshot save output -"
-SHOT_AREA = "grimshot save area -"
+# Fallback screenshots (no freeze / failed grab) use grim and slurp directly.
+# The whole-output commands below are the generic form (all outputs); at run
+# time entry_command() captures the pinned or focused output when known.
+SHOT_OUT = "grim -"
+SHOT_AREA = 'geom=$(slurp -d) && [ -n "$geom" ] && grim -g "$geom" -'
 SWAPPY = "swappy -f -"
 GSR = "gsr-ui-cli"
 
@@ -718,8 +721,24 @@ def run_shell(cmd):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def run_entry(eid, dry_run):
-    cmd = ENTRIES[eid][6]
+def entry_command(eid, output=None):
+    """Shell command for an entry. Screenshot fallbacks capture OUTPUT (the
+    pinned OutputSnapshot) when given, else the focused output, else all outputs."""
+    kind = SHOT_KINDS.get(eid)
+    if kind is None:
+        return ENTRIES[eid][6]
+    sink = UPLOAD if eid.startswith("up-") else SWAPPY
+    if kind == "area":
+        # slurp cancelled (non-zero exit) or empty selection: capture nothing
+        return f"{SHOT_AREA} | {sink}"
+    if output is None:
+        output = focused_output()
+    grab = f"grim -o {shlex.quote(output['name'])} -" if output is not None else SHOT_OUT
+    return f"{grab} | {sink}"
+
+
+def run_entry(eid, dry_run, output=None):
+    cmd = entry_command(eid, output)
     if dry_run:
         print(f"[dry-run] {eid}: {cmd}", flush=True)
         return
@@ -1199,7 +1218,7 @@ def run_session(args):
                 # recording / replay / panel, or no frozen frame: lift first, old behaviour
                 freeze_lift(freeze)
                 freeze = None
-                run_entry(chosen, args.dry_run)
+                run_entry(chosen, args.dry_run, output)
         finally:
             _CLEANUP["freeze"] = freeze
             if win is not None:
