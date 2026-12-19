@@ -90,7 +90,7 @@ def test_focus_change_after_acquisition_keeps_pinned_output(cm, sway, monkeypatc
         pass
 
     def fake_freeze(pixbuf, output_name):
-        freeze_outputs.append(output_name)
+        freeze_outputs.append(output_name.name)
         raise StopHere()
     monkeypatch.setattr(cm, "Freeze", fake_freeze)
     monkeypatch.setattr(cm, "freeze_lift", lambda f: None)
@@ -113,7 +113,7 @@ def test_no_early_grab_pins_once_at_session_start(cm, sway, monkeypatch):
         pass
 
     def fake_freeze(pixbuf, output_name):
-        freeze_outputs.append(output_name)
+        freeze_outputs.append(output_name.name)
         move_focus(sway, "HDMI-A-1")
         raise StopHere()
     monkeypatch.setattr(cm, "Freeze", fake_freeze)
@@ -141,3 +141,79 @@ def test_crop_bounds_use_pinned_snapshot(cm):
     snap = cm.OutputSnapshot.from_sway(out("HDMI-A-1", x=1920))
     assert cm.on_output(snap, (2000, 10, 100, 100))
     assert not cm.on_output(snap, (10, 10, 100, 100))
+
+
+
+# --- GDK monitor mapping ---------------------------------------------------
+
+class FakeMonitor:
+    def __init__(self, x, y, w, h, connector=None, model="Some Model"):
+        self._g = types.SimpleNamespace(x=x, y=y, width=w, height=h)
+        self._connector = connector
+        self._model = model
+        if connector is not None:
+            self.get_connector = lambda: self._connector
+
+    def get_geometry(self):
+        return self._g
+
+    def get_model(self):
+        return self._model
+
+
+class FakeDisplay:
+    def __init__(self, mons):
+        self.mons = mons
+
+    def get_n_monitors(self):
+        return len(self.mons)
+
+    def get_monitor(self, i):
+        return self.mons[i]
+
+
+def snap(cm, name, x, y=0, w=1920, h=1080):
+    return cm.OutputSnapshot(name=name, width=w, height=h, scale=1.0, x=x, y=y)
+
+
+def test_same_size_monitors_match_by_position(cm):
+    left, right = FakeMonitor(0, 0, 1920, 1080), FakeMonitor(1920, 0, 1920, 1080)
+    d = FakeDisplay([left, right])
+    assert cm.match_gdk_monitor(d, snap(cm, "DP-1", 0)) is left
+    assert cm.match_gdk_monitor(d, snap(cm, "HDMI-A-1", 1920)) is right
+
+
+def test_model_name_is_not_identity(cm):
+    # her monitor: sway name DP-2, GDK model "LG ULTRAWIDE"
+    m = FakeMonitor(0, 0, 2560, 1080, model="LG ULTRAWIDE")
+    assert cm.match_gdk_monitor(FakeDisplay([m]), snap(cm, "DP-2", 0, w=2560, h=1080)) is m
+    other = FakeMonitor(0, 0, 1920, 1080, model="DP-2")
+    assert cm.match_gdk_monitor(FakeDisplay([other]), snap(cm, "DP-2", 0)) is other
+
+
+def test_mirrored_outputs_are_ambiguous(cm):
+    d = FakeDisplay([FakeMonitor(0, 0, 1920, 1080), FakeMonitor(0, 0, 1920, 1080)])
+    assert cm.match_gdk_monitor(d, snap(cm, "DP-1", 0)) is None
+
+
+def test_connector_match_wins_when_geometry_overlaps(cm):
+    a = FakeMonitor(0, 0, 1920, 1080, connector="DP-1")
+    b = FakeMonitor(0, 0, 1920, 1080, connector="HDMI-A-1")
+    d = FakeDisplay([a, b])
+    assert cm.match_gdk_monitor(d, snap(cm, "HDMI-A-1", 0)) is b
+    assert cm.match_gdk_monitor(d, snap(cm, "DP-1", 0)) is a
+
+
+def test_rounding_tolerance_only_when_no_exact_match(cm):
+    exact = FakeMonitor(1920, 0, 1536, 864)
+    near = FakeMonitor(1921, 0, 1536, 864)
+    assert cm.match_gdk_monitor(FakeDisplay([near, exact]), snap(cm, "DP-3", 1920, w=1536, h=864)) is exact
+    assert cm.match_gdk_monitor(FakeDisplay([near]), snap(cm, "DP-3", 1920, w=1536, h=864)) is near
+
+
+def test_no_match_or_no_display_returns_none(cm):
+    d = FakeDisplay([FakeMonitor(0, 0, 1920, 1080)])
+    assert cm.match_gdk_monitor(d, snap(cm, "DP-9", 5000)) is None
+    assert cm.match_gdk_monitor(None, snap(cm, "DP-1", 0)) is None
+    assert cm.match_gdk_monitor(d, None) is None
+    assert cm.match_gdk_monitor(FakeDisplay([]), snap(cm, "DP-1", 0)) is None

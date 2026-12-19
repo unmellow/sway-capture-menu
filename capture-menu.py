@@ -342,21 +342,60 @@ def grab_output(name):
     return None
 
 
-def output_monitor(win, name):
-    """Put a layer-shell window on the named GDK monitor, if found."""
-    display = Gdk.Display.get_default()
-    if display is None:
-        return
-    for i in range(display.get_n_monitors()):
-        mon = display.get_monitor(i)
-        if mon.get_model() == name:
-            GtkLayerShell.set_monitor(win, mon)
-            return
+def _monitors(display):
+    return [display.get_monitor(i) for i in range(display.get_n_monitors())]
+
+
+def _unique(matches):
+    """The single match, or None if there are none or more than one (ambiguous)."""
+    return matches[0] if len(matches) == 1 else None
+
+
+def match_gdk_monitor(display, output):
+    """The GDK monitor showing output (an OutputSnapshot), or None.
+
+    1. Connector name, if the monitor exposes one (GTK3 Gdk.Monitor has no
+       get_connector; kept for monitors that do). Exact and unique.
+    2. Otherwise full logical geometry (x, y, width, height): sway's output
+       "rect" and GTK3 Gdk.Monitor.get_geometry() are both in logical layout
+       coordinates. Exact match first, then within 1 px for fractional scaling.
+    Several monitors matching (mirrored outputs on the same rectangle) is
+    ambiguous and gives None, as does no match. The monitor model name is
+    never used as identity (e.g. DP-2 is "LG ULTRAWIDE").
+    """
+    if display is None or output is None:
+        return None
+    try:
+        mons = _monitors(display)
+        named = []
+        for m in mons:
+            get_conn = getattr(m, "get_connector", None)
+            if callable(get_conn):
+                conn = get_conn()
+                if conn:
+                    named.append((m, conn))
+        if named:
+            hits = [m for m, conn in named if conn == output.name]
+            if hits:
+                return _unique(hits)
+            # connectors known but none is this output: fall through to geometry
+        geoms = []
+        for m in mons:
+            g = m.get_geometry()
+            geoms.append((m, (g.x, g.y, g.width, g.height)))
+        want = (output.x, output.y, output.width, output.height)
+        exact = [m for m, g in geoms if g == want]
+        if exact:
+            return _unique(exact)
+        near = [m for m, g in geoms if all(abs(a - b) <= 1 for a, b in zip(g, want))]
+        return _unique(near)
+    except Exception:
+        return None
 
 
 class Freeze(Gtk.Window):
     """Fullscreen frozen picture of one output, below the menu."""
-    def __init__(self, pixbuf, output_name):
+    def __init__(self, pixbuf, output):
         super().__init__()
         self.pixbuf = pixbuf
         GtkLayerShell.init_for_window(self)
@@ -367,7 +406,12 @@ class Freeze(Gtk.Window):
             GtkLayerShell.set_anchor(self, edge, True)
         GtkLayerShell.set_exclusive_zone(self, -1)
         GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
-        output_monitor(self, output_name)
+        # only pin the monitor when exactly one GDK monitor matches the output
+        mon = match_gdk_monitor(Gdk.Display.get_default(),
+                                output if isinstance(output, OutputSnapshot)
+                                else OutputSnapshot.from_sway(output) if output else None)
+        if mon is not None:
+            GtkLayerShell.set_monitor(self, mon)
         self.area = Gtk.DrawingArea()
         self.area.connect("draw", self.on_draw)
         self.add(self.area)
@@ -897,7 +941,7 @@ def run_session(args):
     try:
         if frozen is not None:
             try:
-                freeze = Freeze(frozen, output["name"])
+                freeze = Freeze(frozen, output)
                 freeze.show_all()
                 # push the frozen picture to the compositor right away; the menu
                 # is mapped afterwards, so it still stacks above the freeze

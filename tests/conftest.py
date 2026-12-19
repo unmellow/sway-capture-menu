@@ -13,6 +13,13 @@ from pathlib import Path
 
 import pytest
 
+# Never let a test open a GTK window on the user's screen: hide the display
+# before GTK is imported. Tests must also be run with
+#   env -u WAYLAND_DISPLAY -u DISPLAY
+for _v in ("WAYLAND_DISPLAY", "DISPLAY"):
+    os.environ.pop(_v, None)
+os.environ["WAYLAND_DISPLAY"] = "capture-menu-test-none"
+
 SCRIPT = Path(__file__).resolve().parent.parent / "capture-menu.py"
 
 
