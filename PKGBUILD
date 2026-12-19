@@ -18,10 +18,10 @@ depends=(
   'curl'
   'libnotify'
   'gpu-screen-recorder'
-)
-optdepends=(
-  'sway: for the Print keybinding and focused-output detection'
-  'gpu-screen-recorder-ui: if gsr-ui-cli is required'
+  'gpu-screen-recorder-ui'
+  'swappy'
+  'bash'
+  'sway'
 )
 source=("capture-menu.py"
         "60-capture-keys.conf.example")
