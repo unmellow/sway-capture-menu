@@ -57,26 +57,30 @@ def test_crop_frozen_reports_save_failure(cm, tmp_path, mode):
     assert cm.crop_frozen(Pix("ok"), out, (10, 10, 100, 100), str(tmp_path / "c.png")) is True
 
 
-def test_run_frozen_shot_removes_image_when_shell_raises(cm, monkeypatch, tmp_path):
+def test_run_frozen_shot_removes_image_when_spawn_raises(cm, monkeypatch, tmp_path):
     img = tmp_path / "shot.png"
     img.write_bytes(b"png")
 
-    def boom(cmd):
-        raise OSError("bash missing")
-    monkeypatch.setattr(cm, "run_shell", boom)
+    def boom(*a, **k):
+        raise OSError("swappy missing")
+    monkeypatch.setattr(cm.subprocess, "Popen", boom)
     with pytest.raises(OSError):
         cm.run_frozen_shot("shot-screen", str(img), False)
     assert not img.exists()
 
 
-def test_run_frozen_shot_leaves_deletion_to_shell_on_success(cm, monkeypatch, tmp_path):
+def test_run_frozen_shot_unlinks_image_right_after_spawn(cm, monkeypatch, tmp_path):
     img = tmp_path / "shot.png"
     img.write_bytes(b"png")
-    cmds = []
-    monkeypatch.setattr(cm, "run_shell", cmds.append)
+    calls = []
+
+    def fake_popen(argv, stdin=None, **kw):
+        calls.append((list(argv), stdin.read(), os.path.exists(img)))
+        return None
+    monkeypatch.setattr(cm.subprocess, "Popen", fake_popen)
     cm.run_frozen_shot("shot-screen", str(img), False)
-    assert len(cmds) == 1 and "; rm -f " in cmds[0]
-    assert img.exists()
+    assert calls == [(["swappy", "-f", "-"], b"png", True)]   # readable while spawning
+    assert not img.exists()                                   # unlinked right after
 
 
 @pytest.fixture

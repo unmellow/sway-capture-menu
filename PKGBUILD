@@ -18,7 +18,6 @@ depends=(
   'libnotify'
   'gpu-screen-recorder-ui'
   'swappy'
-  'bash'
   'sway'
 )
 source=("capture-menu.py"

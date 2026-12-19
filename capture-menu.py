@@ -30,7 +30,7 @@ click outside, cancel, error, SIGTERM/SIGINT/SIGHUP or a crash of this
 process (the compositor removes its surfaces when it exits).
 CAPTURE_MENU_NO_FREEZE=1 disables the freeze (old behaviour).
 """
-import os, sys, signal, subprocess, argparse, json, tempfile, time, threading, shlex
+import os, sys, signal, subprocess, argparse, json, tempfile, time, threading
 from dataclasses import dataclass
 
 # Fast freeze (2026-12-15b): start the screen grab BEFORE the GTK imports, so
@@ -166,7 +166,7 @@ if _CLIENT:
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
-from gi.repository import Gtk, Gdk, GLib, GtkLayerShell, GdkPixbuf
+from gi.repository import Gtk, Gdk, GLib, Gio, GtkLayerShell, GdkPixbuf
 
 # Unix signal sources: GLibUnix.signal_add where available, else the old GLib one.
 try:
@@ -176,13 +176,14 @@ try:
 except (ImportError, ValueError):
     signal_add = GLib.unix_signal_add
 
-UPLOAD = 'curl -s -F "file=@-;filename=.png" https://x0.at/ | tee >(wl-copy) >(xargs notify-send)'
+# Every external program is launched directly (argv lists), never through a shell.
+UPLOAD_CMD = ["curl", "-fsS", "-F", "file=@-;filename=.png", "https://x0.at/"]
 # Fallback screenshots (no freeze / failed grab) use grim and slurp directly.
-# The whole-output commands below are the generic form (all outputs); at run
-# time entry_command() captures the pinned or focused output when known.
-SHOT_OUT = "grim -"
-SHOT_AREA = 'geom=$(slurp -d) && [ -n "$geom" ] && grim -g "$geom" -'
-SWAPPY = "swappy -f -"
+# The whole-output form below is generic (all outputs); at run time the pinned
+# or focused output is captured when known.
+SHOT_OUT = ["grim", "-"]
+SHOT_AREA = ["slurp", "-d", "->", "grim", "-g", "<selection>", "-"]
+SWAPPY_CMD = ["swappy", "-f", "-"]
 GSR = "gsr-ui-cli"
 
 # (section, [(id, key keyval, key label, icon, title, description, command)])
@@ -190,16 +191,16 @@ SECTIONS = [
     ("Screenshot", [
         ("shot-screen", "o", "o", "video-display", "Whole screen",
          "Captures the whole monitor and opens it in Swappy so you can mark it up, copy or save it.",
-         f"{SHOT_OUT} | {SWAPPY}"),
+         " ".join(SHOT_OUT + ["|"] + SWAPPY_CMD)),
         ("shot-area", "p", "p", "image-crop", "Pick an area",
          "Drag a box (or click a window) to capture just that part, then edit it in Swappy.",
-         f"{SHOT_AREA} | {SWAPPY}"),
+         " ".join(SHOT_AREA + ["|"] + SWAPPY_CMD)),
         ("up-screen", "O", "⇧ O", "cloud-upload", "Share whole screen",
          "Uploads a whole-screen shot to x0.at (public link) and copies the link to your clipboard.",
-         f"{SHOT_OUT} | {UPLOAD}"),
+         " ".join(SHOT_OUT + ["|"] + UPLOAD_CMD)),
         ("up-area", "P", "⇧ P", "send-to", "Share an area",
          "Pick an area, upload it to x0.at (public link) and copy the link to your clipboard.",
-         f"{SHOT_AREA} | {UPLOAD}"),
+         " ".join(SHOT_AREA + ["|"] + UPLOAD_CMD)),
     ]),
     ("Record video", [
         ("rec-screen", "r", "r", "record-desktop", "Record screen",
@@ -716,62 +717,160 @@ class Menu(Gtk.Window):
         return True
 
 
-def run_shell(cmd):
-    subprocess.Popen(["bash", "-c", cmd], start_new_session=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+REC_DELAY_S = 0.25     # let the overlay disappear before gsr looks at the screen
 
 
-def entry_command(eid, output=None):
-    """Shell command for an entry. Screenshot fallbacks capture OUTPUT (the
-    pinned OutputSnapshot) when given, else the focused output, else all outputs."""
+def spawn(argv, stdin=subprocess.DEVNULL):
+    """Start a detached program; it keeps running after the menu exits."""
+    return subprocess.Popen(argv, stdin=stdin, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def notify(summary, body=""):
+    try:
+        spawn(["notify-send", "-a", "Capture", summary, body])
+    except OSError:
+        pass
+
+
+def entry_description(eid, output=None):
+    """Human-readable description of what an entry runs (dry-run output)."""
     kind = SHOT_KINDS.get(eid)
     if kind is None:
-        return ENTRIES[eid][6]
-    sink = UPLOAD if eid.startswith("up-") else SWAPPY
+        return " ".join(entry_argv(eid))
+    sink = " ".join(UPLOAD_CMD if eid.startswith("up-") else SWAPPY_CMD)
     if kind == "area":
-        # slurp cancelled (non-zero exit) or empty selection: capture nothing
-        return f"{SHOT_AREA} | {sink}"
+        return "slurp -d (cancel: nothing) -> grim -g <selection> - | " + sink
     if output is None:
         output = focused_output()
-    grab = f"grim -o {shlex.quote(output['name'])} -" if output is not None else SHOT_OUT
+    grab = f"grim -o {output['name']} -" if output is not None else "grim -"
     return f"{grab} | {sink}"
 
 
+def entry_argv(eid):
+    """argv for a recorder entry."""
+    return ENTRIES[eid][6].split()
+
+
 def run_entry(eid, dry_run, output=None):
-    cmd = entry_command(eid, output)
     if dry_run:
-        print(f"[dry-run] {eid}: {cmd}", flush=True)
+        print(f"[dry-run] {eid}: {entry_description(eid, output)}", flush=True)
         return
+    if eid in SHOT_KINDS:
+        fallback_shot(eid, output)
+        return
+    argv = entry_argv(eid)
     # small delay so the overlay is gone before gsr looks at the screen; entries
     # that don't capture the screen right away run at once
     if eid in ("rec-screen", "rec-area", "rec-window"):
-        run_shell(f"sleep 0.25; {cmd}")
+        time.sleep(REC_DELAY_S)
+    spawn(argv)
+
+
+def fallback_shot(eid, output=None):
+    """No freeze / failed grab: capture now with grim (after slurp for areas),
+    then hand the PNG to swappy or the upload, like a frozen shot."""
+    if SHOT_KINDS[eid] == "area":
+        try:
+            r = subprocess.run(["slurp", "-d"], capture_output=True, text=True)
+        except OSError:
+            return
+        geom = r.stdout.strip()
+        if r.returncode != 0 or not geom:
+            return                    # cancelled: capture nothing
+        grab = ["grim", "-g", geom, "-"]
     else:
-        run_shell(cmd)
+        if output is None:
+            output = focused_output()
+        grab = ["grim", "-o", output["name"], "-"] if output is not None else ["grim", "-"]
+    fd, dest = tempfile.mkstemp(prefix="capture-menu-shot-", suffix=".png", dir=RUNTIME)
+    ok = False
+    try:
+        with os.fdopen(fd, "wb") as f:
+            ok = subprocess.run(grab, stdout=f, stderr=subprocess.DEVNULL).returncode == 0
+    except Exception as exc:
+        print(f"capture-menu: screenshot failed: {exc}", file=sys.stderr)
+    if not ok:
+        _unlink(dest)
+        return
+    run_frozen_shot(eid, dest, False)
 
 
 def run_frozen_shot(eid, image, dry_run):
-    """Screenshot entries: use the frozen frame (file `image`), never re-grab."""
+    """Screenshot entries: use the PNG file IMAGE, never re-grab. The file is
+    removed right after the reader is started (it keeps its open fd)."""
     upload = eid.startswith("up-")
-    q = shlex.quote(image)
-    if upload:
-        cmd = f"cat {q} | {UPLOAD}"
-    else:
-        cmd = f"{SWAPPY} < {q}"
-    cmd += f"; rm -f {q}"
     if dry_run:
-        print(f"[dry-run] {eid} (frozen): {cmd}", flush=True)
-        os.remove(image)
+        sink = " ".join(UPLOAD_CMD if upload else SWAPPY_CMD)
+        print(f"[dry-run] {eid} (frozen): {sink} < {image}", flush=True)
+        _unlink(image)
+        return
+    if upload:
+        upload_shot(image)
         return
     try:
-        run_shell(cmd)
-    except Exception:
-        # the shell never started, so its "; rm -f" will not remove the image
+        with open(image, "rb") as f:
+            spawn(SWAPPY_CMD, stdin=f)
+    finally:
         _unlink(image)
-        raise
 
 
+def upload_done(rc, out, err=""):
+    """Upload finished: copy the link and notify, or notify the failure."""
+    url = (out or "").strip()
+    if rc == 0 and url.startswith(("http://", "https://")) and len(url.split()) == 1:
+        try:
+            spawn(["wl-copy", "--", url])
+        except OSError:
+            pass
+        notify("Screenshot uploaded", url)
+        return True
+    detail = (err or "").strip() or (f"unexpected response: {url}" if url else f"curl exit status {rc}")
+    notify("Screenshot upload failed", detail)
+    return False
 
+
+def upload_shot(image):
+    """Upload IMAGE to x0.at. In the helper (GLib main loop running) curl runs
+    asynchronously; otherwise wait for it here, after the menu has closed."""
+    try:
+        f = open(image, "rb")
+    except OSError:
+        _unlink(image)
+        notify("Screenshot upload failed", "could not read the screenshot")
+        return
+    if Gtk.main_level() > 0:
+        try:
+            launcher = Gio.SubprocessLauncher.new(
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE)
+            launcher.take_stdin_fd(os.dup(f.fileno()))   # launcher owns its copy
+            proc = launcher.spawnv(UPLOAD_CMD)
+        except Exception as exc:
+            f.close()
+            _unlink(image)
+            upload_done(-1, "", str(exc))
+            return
+        f.close()
+        _unlink(image)                # curl holds the inherited fd
+
+        def done(proc, res):
+            try:
+                _, out, err = proc.communicate_utf8_finish(res)
+                status = proc.get_exit_status() if proc.get_if_exited() else -1
+                upload_done(status, out, err)
+            except Exception as exc:
+                upload_done(-1, "", str(exc))
+        proc.communicate_utf8_async(None, None, done)
+        return
+    try:
+        r = subprocess.run(UPLOAD_CMD, stdin=f, capture_output=True, text=True)
+        rc, out, err = r.returncode, r.stdout, r.stderr
+    except Exception as exc:
+        rc, out, err = -1, "", str(exc)
+    finally:
+        f.close()
+        _unlink(image)
+    upload_done(rc, out, err)
 
 
 # Persistent helper (--daemon): GTK is already loaded, so a request only pays
