@@ -24,7 +24,7 @@ bindsym Print exec $capture_menu || swaymsg mode "Capture"
 
 ## Development
 
-The project is being refactored toward a testable session controller with generation-based stale-callback protection. See `capture-menu-improvements.md` for the full instruction list derived from the adversarial review.
+The project is being refactored toward a testable session controller with generation-based stale-callback protection. `capture-menu-improvements.md` holds the historical planning notes from that review; Priorities 1–6 are implemented, and some of its earlier proposals were superseded (see the banner at its top).
 
 ## License
 

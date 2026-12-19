@@ -1,3 +1,13 @@
+> **Historical planning notes (2026-12-18).** Priorities 1–6 described in this
+> project have since been implemented (session generations, single-instance
+> helper lock, pinned output identity, freeze readiness with fallback timeout,
+> idempotent cleanup, and the fault-injection matrix). Some earlier proposals
+> in this file — notably focusing/raising an open menu on a second Print, and
+> splitting the code into a package of modules — were superseded by the current
+> design: everything stays in the single file `capture-menu.py`, and a second
+> Print closes the open menu. Treat this document as history, not as the
+> current instruction list.
+
 # Instructions: Improving, Git-ifying, and Packaging the Sway Capture Menu
 
 **For: manager chan**  
