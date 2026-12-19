@@ -220,3 +220,48 @@ def test_timeout_after_close_cannot_unlock(cm, timers):
     cm.session_present_timeout(gen1)                   # old session's timeout
     assert cm.session_state() == "FRAME_READY"
     assert not cm.session_ready(gen2)
+
+
+def test_stale_timeout_does_not_untrack_newer_session_timer(cm, timers):
+    gen_a = cm.session_begin()
+    cm.arm_present_timeout(gen_a)
+    tid_a = cm._SESSION["present_timeout_id"]
+    cm.session_close()
+    assert tid_a in timers.removed
+
+    gen_b = cm.session_begin()
+    cm.arm_present_timeout(gen_b)
+    tid_b = cm._SESSION["present_timeout_id"]
+    assert tid_b != tid_a
+
+    assert cm.session_present_timeout(gen_a) is False   # A's delayed callback
+    assert cm._SESSION["present_timeout_id"] == tid_b   # B's timer still tracked
+    assert cm.session_state() == "STARTING"
+
+    cm.session_close()                                  # B closes: its timer is cancelled
+    assert tid_b in timers.removed
+    assert cm._SESSION["present_timeout_id"] is None
+
+
+def test_stale_timeout_then_newer_session_presents(cm, timers):
+    gen_a = cm.session_begin()
+    cm.arm_present_timeout(gen_a)
+    cm.session_close()
+    gen_b = cm.session_begin()
+    cm.arm_present_timeout(gen_b)
+    tid_b = cm._SESSION["present_timeout_id"]
+    cm.session_present_timeout(gen_a)
+    assert cm._SESSION["present_timeout_id"] == tid_b
+    cm.session_presented(gen_b)
+    assert tid_b in timers.removed
+    assert cm._SESSION["present_timeout_id"] is None
+
+
+def test_late_paint_after_degraded_clears_degraded_flag(cm, timers):
+    gen = cm.session_begin()
+    cm.session_frame_ready(gen)
+    cm.session_present_timeout(gen)
+    assert cm._SESSION["degraded_ready"] is True
+    cm.session_presented(gen)
+    assert cm.session_state() == "READY"
+    assert cm._SESSION["degraded_ready"] is False

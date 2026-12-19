@@ -153,7 +153,7 @@ def test_cleanup_on_exception(cm, monkeypatch, sources):
 def test_cleanup_on_grab_exception(cm, monkeypatch, sources):
     """Failure while grabbing (before the menu) still cleans up once."""
     monkeypatch.delenv("CAPTURE_MENU_NO_FREEZE", raising=False)
-    cm._PRE.update(proc=None, path=None, output=None)
+    cm._PRE.update(proc=None, output=None)
     monkeypatch.setattr(cm, "pin_output", lambda: cm.OutputSnapshot("DP-1", 1920, 1080, 1.0))
 
     def boom(name):

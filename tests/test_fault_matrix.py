@@ -132,14 +132,12 @@ def env(cm, monkeypatch):
     monkeypatch.setattr(cm.GLib, "MainLoop", FakeLoop)
     monkeypatch.setattr(cm.GLib, "timeout_add", lambda *a: 999)
     monkeypatch.setattr(cm.GLib, "source_remove", lambda sid: True)
-    for name in ("GLibUnix",):
-        pass
     monkeypatch.setattr(cm, "Menu", make_menu_cls(cm, log=log))
     # no real signals: pretend adding returns an id
     monkeypatch.setattr(cm.GLib, "unix_signal_add", lambda *a: 500, raising=False)
-    cm._PRE.update(proc=None, path=None, output=None)
+    cm._PRE.update(proc=None, output=None)
     yield types.SimpleNamespace(log=log)
-    cm._PRE.update(proc=None, path=None, output=None)
+    cm._PRE.update(proc=None, output=None)
 
 
 def send_request(cm, payload=b"{}\n"):

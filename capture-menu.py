@@ -30,14 +30,36 @@ click outside, cancel, error, SIGTERM/SIGINT/SIGHUP or a crash of this
 process (the compositor removes its surfaces when it exits).
 CAPTURE_MENU_NO_FREEZE=1 disables the freeze (old behaviour).
 """
-import os, sys, signal, subprocess, argparse, json, tempfile, time, threading
+import os, sys, signal, subprocess, argparse, json, tempfile, time, threading, shlex
 from dataclasses import dataclass
 
 # Fast freeze (2026-12-15b): start the screen grab BEFORE the GTK imports, so
 # grim runs while Python loads GTK. The grab is uncompressed PPM (grim -t ppm),
 # which skips PNG encoding; it is turned into a PNG only later, if a shot is
 # actually taken. If the early grab is not possible, main() grabs as before.
-_PRE = {"proc": None, "path": None, "output": None}
+_PRE = {"proc": None, "output": None}
+
+# Runtime directory and the files in it, resolved once.
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+PIDFILE = os.path.join(RUNTIME, "capture-menu.pid")
+DAEMON_SOCK = os.path.join(RUNTIME, "capture-menu.sock")
+HELPER_LOCK = os.path.join(RUNTIME, "capture-menu.lock")
+
+
+def _running_menu_pid():
+    """PID of another live capture menu recorded in the pid file, or None."""
+    try:
+        with open(PIDFILE) as f:
+            old = int(f.read().strip())
+        if old == os.getpid():
+            return None
+        with open(f"/proc/{old}/cmdline", "rb") as f:
+            args = f.read().decode(errors="replace").split("\0")
+    except (OSError, ValueError):
+        return None
+    if any(os.path.basename(a) in ("capture-menu", "capture-menu.py") for a in args if a):
+        return old
+    return None
 
 
 # Output identity (2026-12-18): the output a session works on is resolved once,
@@ -95,11 +117,7 @@ def pick_focused(outs):
 
 def _early_toggle_closes():
     """True if another capture menu is open (this call will just close it)."""
-    try:
-        old = int(open(os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "capture-menu.pid")).read().strip())
-        return old != os.getpid() and "capture-menu" in open(f"/proc/{old}/cmdline").read()
-    except (OSError, ValueError):
-        return False
+    return _running_menu_pid() is not None
 
 
 def _start_early_grab():
@@ -120,11 +138,6 @@ def _start_early_grab():
         _PRE["proc"] = None
 
 
-def _daemon_alive():
-    return os.path.exists(DAEMON_SOCK) and "--no-daemon" not in sys.argv and "--daemon" not in sys.argv
-
-
-DAEMON_SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "capture-menu.sock")
 _CLIENT = False
 if "--daemon" not in sys.argv and "--list" not in sys.argv:
     try:
@@ -154,6 +167,14 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gtk, Gdk, GLib, GtkLayerShell, GdkPixbuf
+
+# Unix signal sources: GLibUnix.signal_add where available, else the old GLib one.
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+    signal_add = GLibUnix.signal_add
+except (ImportError, ValueError):
+    signal_add = GLib.unix_signal_add
 
 UPLOAD = 'curl -s -F "file=@-;filename=.png" https://x0.at/ | tee >(wl-copy) >(xargs notify-send)'
 SHOT_OUT = "grimshot save output -"
@@ -211,7 +232,6 @@ KEYMAP = {e[1]: e for e in ENTRIES.values()}
 
 SHOT_KINDS = {"shot-screen": "screen", "up-screen": "screen",
               "shot-area": "area", "up-area": "area"}
-RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 
 CSS = b"""
 window.capture-overlay { background-color: rgba(0, 0, 0, 0.35); }
@@ -259,8 +279,6 @@ button.tile:hover .key, button.tile:focus .key { background-color: rgba(240, 84,
 tooltip.background, tooltip { background-color: rgba(26,26,26,0.95); color: #d8d0d0; border-radius: 8px; }
 """
 
-PIDFILE = os.path.join(RUNTIME, "capture-menu.pid")
-HELPER_LOCK = os.path.join(RUNTIME, "capture-menu.lock")
 _HELPER_LOCK_FD = None     # kept open while this process is the helper
 
 
@@ -456,7 +474,7 @@ def wait_menu_gone(win):
         pass
 
 
-def select_area(output=None):
+def select_area():
     """slurp over the frozen picture; returns (x, y, w, h) in layout coords or None."""
     try:
         r = subprocess.run(["slurp", "-d"], capture_output=True, text=True)
@@ -498,8 +516,11 @@ def crop_frozen(pixbuf, output, geom, dest):
     x1, y1 = min(pw, x1), min(ph, y1)
     if x1 <= x0 or y1 <= y0:
         return False
-    pixbuf.new_subpixbuf(x0, y0, x1 - x0, y1 - y0).savev(dest, "png", [], [])
-    return True
+    try:
+        ok = pixbuf.new_subpixbuf(x0, y0, x1 - x0, y1 - y0).savev(dest, "png", [], [])
+    except Exception:
+        ok = False
+    return bool(ok)
 
 
 def recorder_state():
@@ -584,7 +605,7 @@ class Menu(Gtk.Window):
             card.pack_start(lab, False, False, 0)
             row = Gtk.Box(spacing=10, homogeneous=True)
             for e in entries:
-                row.pack_start(self.tile(e, None), True, True, 0)
+                row.pack_start(self.tile(e), True, True, 0)
             card.pack_start(row, False, False, 0)
 
         self.desc = Gtk.Label(label="Hover or arrow to a tile for details.", xalign=0)
@@ -636,15 +657,13 @@ class Menu(Gtk.Window):
         l.get_style_context().add_class(kind)
         return l
 
-    def tile(self, e, replay):
+    def tile(self, e):
         eid, _kv, keylab, icon, title, desc, _cmd = e
         b = Gtk.Button()
         if eid in ("replay-save", "replay-1min"):
             self.replay_tiles.append((b, desc))
         b.get_style_context().add_class("tile")
         b.set_relief(Gtk.ReliefStyle.NONE)
-        if replay is False and eid in ("replay-save", "replay-1min"):
-            desc += "  (Replay is off right now; turn it on with ⇧ S first.)"
         b.set_tooltip_text(desc)
         v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DIALOG)
@@ -715,7 +734,7 @@ def run_entry(eid, dry_run):
 def run_frozen_shot(eid, image, dry_run):
     """Screenshot entries: use the frozen frame (file `image`), never re-grab."""
     upload = eid.startswith("up-")
-    q = shlex_quote(image)
+    q = shlex.quote(image)
     if upload:
         cmd = f"cat {q} | {UPLOAD}"
     else:
@@ -725,12 +744,14 @@ def run_frozen_shot(eid, image, dry_run):
         print(f"[dry-run] {eid} (frozen): {cmd}", flush=True)
         os.remove(image)
         return
-    run_shell(cmd)
+    try:
+        run_shell(cmd)
+    except Exception:
+        # the shell never started, so its "; rm -f" will not remove the image
+        _unlink(image)
+        raise
 
 
-def shlex_quote(v):
-    import shlex
-    return shlex.quote(v)
 
 
 
@@ -825,6 +846,7 @@ def session_presented(generation):
     if session_state() in ("STARTING", "FRAME_READY"):
         _set_state("PRESENTED")
     elif session_state() == "READY_DEGRADED":
+        _SESSION["degraded_ready"] = False
         _set_state("READY")           # paint arrived after the fallback: confirmed now
     _maybe_ready(generation)
     return True
@@ -832,7 +854,10 @@ def session_presented(generation):
 
 def session_present_timeout(generation):
     """Fallback: paint signal missing for PRESENT_FALLBACK_MS. Degraded-ready."""
-    _SESSION["present_timeout_id"] = None
+    if _SESSION.get("present_timeout_gen") == generation:
+        # only forget the timer if it is this generation's own timer
+        _SESSION["present_timeout_id"] = None
+        _SESSION["present_timeout_gen"] = None
     if not session_valid(generation) or _SESSION.get("no_freeze"):
         return False                  # closed, or belongs to an older session
     if _SESSION.get("presented") or session_state() in ("READY", "READY_DEGRADED"):
@@ -847,12 +872,14 @@ def arm_present_timeout(generation):
     cancel_present_timeout()
     _SESSION["present_timeout_id"] = GLib.timeout_add(
         PRESENT_FALLBACK_MS, session_present_timeout, generation)
+    _SESSION["present_timeout_gen"] = generation
 
 
 def cancel_present_timeout():
     tid = _SESSION.get("present_timeout_id")
     if tid is not None:
         _SESSION["present_timeout_id"] = None
+        _SESSION["present_timeout_gen"] = None
         try:
             GLib.source_remove(tid)
         except Exception:
@@ -963,7 +990,7 @@ def start_session(req, generation=None):
     _SESSION["open"] = True
     _SESSION["cancel"] = False
     # grab right now, before building anything
-    _PRE.update(proc=None, path=None, output=None)
+    _PRE.update(proc=None, output=None)
     _start_early_grab()
     args = argparse.Namespace(dry_run=bool(req.get("dry_run")), list=False,
                               close_after=float(req.get("close_after") or 0),
@@ -976,7 +1003,7 @@ def start_session(req, generation=None):
         session_close()
         _SESSION["open"] = False
         _SESSION["win"] = None
-        _PRE.update(proc=None, path=None, output=None)
+        _PRE.update(proc=None, output=None)
     return False
 
 
@@ -1007,14 +1034,8 @@ def daemon_main():
     srv.setblocking(False)
 
     GLib.io_add_watch(srv.fileno(), GLib.IO_IN, lambda src, cond: on_request(srv, src, cond))
-    try:
-        gi.require_version("GLibUnix", "2.0")
-        from gi.repository import GLibUnix
-        _dsig = GLibUnix.signal_add
-    except (ImportError, ValueError):
-        _dsig = GLib.unix_signal_add
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        _dsig(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
+        signal_add(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
     Gtk.main()
     try:
         os.remove(DAEMON_SOCK)
@@ -1056,11 +1077,11 @@ def main():
 def run_session(args):
     # Toggle: a second Print closes an open menu instead of stacking another.
     try:
-        old = int(open(PIDFILE).read().strip())
-        if old != os.getpid() and "capture-menu" in open(f"/proc/{old}/cmdline").read():
+        old = _running_menu_pid()
+        if old is not None:
             os.kill(old, signal.SIGUSR1)
             return 0
-    except (OSError, ValueError):
+    except OSError:
         pass
     with open(PIDFILE, "w") as f:
         f.write(str(os.getpid()))
@@ -1071,8 +1092,6 @@ def run_session(args):
         generation = session_begin()
         if _PRE["proc"] is not None:
             _CLEANUP["procs"].append(_PRE["proc"])
-        if _PRE["path"]:
-            _CLEANUP["paths"].append(_PRE["path"])
 
         # Freeze: grab the focused output BEFORE any overlay is drawn.
         frozen, output, freeze = None, None, None      # frozen: GdkPixbuf in memory
@@ -1093,7 +1112,6 @@ def run_session(args):
                 frozen = grab_output(output["name"])
 
         win = None
-        sess_sig_ids = []
         try:
             if frozen is not None:
                 try:
@@ -1124,21 +1142,8 @@ def run_session(args):
             # GLib signal sources (not signal.signal): a Python-level handler
             # would stay installed after the session and swallow SIGTERM in the
             # persistent helper.
-            sess_sig_ids = []
-            try:
-                gi.require_version("GLibUnix", "2.0")
-                from gi.repository import GLibUnix
-                _add_sig = GLibUnix.signal_add
-            except (ImportError, ValueError):
-                _add_sig = GLib.unix_signal_add
-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-                sess_sig_ids.append(cleanup_add_source(_add_sig(GLib.PRIORITY_DEFAULT, sig, win.close_menu)))
-            try:
-                gi.require_version("GLibUnix", "2.0")
-                from gi.repository import GLibUnix
-                sess_sig_ids.append(cleanup_add_source(GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, win.close_menu)))
-            except (ImportError, ValueError):
-                sess_sig_ids.append(cleanup_add_source(GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, win.close_menu)))
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1):
+                cleanup_add_source(signal_add(GLib.PRIORITY_DEFAULT, sig, win.close_menu))
             if args.close_after:
                 def close_after_timeout(gen=generation, win=win):
                     if session_valid(gen):
@@ -1170,7 +1175,7 @@ def run_session(args):
                 else:
                     # menu is gone, frozen picture stays up while slurp selects
                     wait_menu_gone(win)
-                    geom = select_area(output)
+                    geom = select_area()
                     freeze_lift(freeze)
                     freeze = None
                     if geom and not on_output(output, geom):
@@ -1182,10 +1187,14 @@ def run_session(args):
                     if geom:
                         fd, crop = tempfile.mkstemp(prefix="capture-menu-crop-", suffix=".png", dir=RUNTIME)
                         os.close(fd)
-                        if crop_frozen(frozen, output, geom, crop):
+                        try:
+                            cropped = crop_frozen(frozen, output, geom, crop)
+                        except Exception:
+                            cropped = False
+                        if cropped:
                             run_frozen_shot(chosen, crop, args.dry_run)
                         else:
-                            os.remove(crop)
+                            _unlink(crop)     # no orphan crop in RUNTIME
             elif chosen:
                 # recording / replay / panel, or no frozen frame: lift first, old behaviour
                 freeze_lift(freeze)
@@ -1202,15 +1211,28 @@ def run_session(args):
     return 0
 
 
+def _unlink(path):
+    """Remove a temp file, ignoring it being already gone or unremovable."""
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def frozen_png(pixbuf):
     """The in-memory frozen frame written out as a PNG file. None on error."""
+    dest = None
     try:
         fd, dest = tempfile.mkstemp(prefix="capture-menu-freeze-", suffix=".png", dir=RUNTIME)
         os.close(fd)
-        pixbuf.savev(dest, "png", [], [])
+        if not pixbuf.savev(dest, "png", [], []):
+            raise RuntimeError("saving the PNG failed")
         return dest
     except Exception as exc:
         print(f"capture-menu: could not convert frozen frame: {exc}", file=sys.stderr)
+        _unlink(dest)                 # no orphan PNG in RUNTIME
         return None
 
 
@@ -1297,7 +1319,7 @@ def cleanup_session():
         except (OSError, ValueError):
             pass
     _SESSION["win"] = None
-    _PRE.update(proc=None, path=None, output=None)
+    _PRE.update(proc=None, output=None)
     return True
 
 

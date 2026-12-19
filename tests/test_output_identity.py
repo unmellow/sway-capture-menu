@@ -39,9 +39,9 @@ def sway(cm, monkeypatch):
     monkeypatch.setattr(cm, "_early_toggle_closes", lambda: False)
     # the module was imported with --list, which skips the early grab
     monkeypatch.setattr(cm.sys, "argv", ["capture-menu.py"])
-    cm._PRE.update(proc=None, path=None, output=None)
+    cm._PRE.update(proc=None, output=None)
     yield state
-    cm._PRE.update(proc=None, path=None, output=None)
+    cm._PRE.update(proc=None, output=None)
 
 
 def move_focus(state, name):
