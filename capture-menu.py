@@ -679,6 +679,9 @@ class Menu(Gtk.Window):
         return False   # arrows / Tab / Enter fall through to the focused tile
 
     def pick(self, eid):
+        gen = getattr(self, "generation", None)
+        if gen is not None and not session_ready(gen):
+            return                    # freeze not presented yet: ignore action
         self.chosen = eid
         self.close_menu()
 
@@ -747,6 +750,7 @@ def session_begin():
     """Start a new session; returns its generation."""
     _SESSION["generation"] = _SESSION.get("generation", 0) + 1
     _SESSION["closed"] = False
+    _SESSION.update(state="STARTING", frame_ready=False, presented=False, no_freeze=False)
     return _SESSION["generation"]
 
 
@@ -755,6 +759,7 @@ def session_close():
     if not _SESSION.get("closed", True):
         _SESSION["generation"] = _SESSION.get("generation", 0) + 1
         _SESSION["closed"] = True
+        _SESSION["state"] = "CLOSED"
 
 
 def session_valid(generation):
@@ -766,6 +771,103 @@ def session_valid(generation):
 def request_generation():
     """Generation a new request is queued under (the last one handed out)."""
     return _SESSION.get("generation", 0)
+
+
+# Freeze readiness (2026-12-18), tied to the session generation:
+#   IDLE -> STARTING -> FRAME_READY -> PRESENTED -> READY -> CLOSED
+# FRAME_READY: the frozen frame is grabbed and loaded into the freeze surface.
+# PRESENTED:   the freeze surface has been painted and its frame handed to the
+#              compositor (GdkFrameClock "after-paint" of the freeze window).
+# The menu accepts actions (tile keys, Enter, clicks on tiles) only in READY.
+# Escape, Print and click-outside close the menu at any time.
+# Without a freeze (CAPTURE_MENU_NO_FREEZE, or the grab failed) the session
+# goes straight to READY.
+#
+# Caveat: GTK3 offers no Wayland presentation feedback (wp_presentation)
+# without pywayland, so PRESENTED means "GTK painted the frame and flushed it
+# to the compositor", not "the compositor confirmed it is on screen". GTK
+# show()/map() alone is never treated as presentation.
+def _set_state(state):
+    _SESSION["state"] = state
+
+
+def session_state():
+    return _SESSION.get("state", "IDLE")
+
+
+def session_frame_ready(generation):
+    """FRAME_READY milestone for this session generation."""
+    if not session_valid(generation) or _SESSION.get("no_freeze"):
+        return False
+    _SESSION["frame_ready"] = True
+    if session_state() == "STARTING":
+        _set_state("FRAME_READY")
+    _maybe_ready(generation)
+    return True
+
+
+def session_presented(generation):
+    """PRESENTED milestone for this session generation (late calls ignored)."""
+    if not session_valid(generation) or _SESSION.get("no_freeze"):
+        return False
+    _SESSION["presented"] = True
+    if session_state() in ("STARTING", "FRAME_READY"):
+        _set_state("PRESENTED")
+    _maybe_ready(generation)
+    return True
+
+
+def _maybe_ready(generation):
+    if session_valid(generation) and _SESSION.get("frame_ready") and _SESSION.get("presented"):
+        _set_state("READY")
+
+
+def session_no_freeze_ready(generation):
+    """No freeze surface in this session: the menu is usable right away."""
+    if not session_valid(generation):
+        return False
+    _SESSION["no_freeze"] = True
+    _set_state("READY")
+    return True
+
+
+def session_ready(generation):
+    """True if this generation is the current, open session and READY."""
+    return session_valid(generation) and session_state() == "READY"
+
+
+def watch_freeze_presented(freeze, generation):
+    """Report PRESENTED once, after the freeze window's first finished paint.
+
+    Uses the GdkFrameClock "after-paint" signal (emitted after GTK painted the
+    frame). If the window has no frame clock, falls back to the freeze area's
+    first "draw", which is still a paint, not show()/map().
+    """
+    done = {"v": False}
+
+    def painted(*_a):
+        if not done["v"]:
+            done["v"] = True
+            session_presented(generation)
+        return False
+
+    clock = None
+    try:
+        gdkwin = freeze.get_window()
+        clock = gdkwin.get_frame_clock() if gdkwin is not None else None
+    except Exception:
+        clock = None
+    if clock is not None:
+        hid = clock.connect("after-paint", painted)
+
+        def disconnect(*_a):
+            try:
+                clock.disconnect(hid)
+            except Exception:
+                pass
+        freeze.connect("destroy", disconnect)
+    else:
+        freeze.area.connect_after("draw", painted)
 
 
 def on_request(srv, source, _cond):
@@ -942,6 +1044,9 @@ def run_session(args):
         if frozen is not None:
             try:
                 freeze = Freeze(frozen, output)
+                session_frame_ready(generation)
+                freeze.realize()      # creates the GdkWindow (not mapped yet)
+                watch_freeze_presented(freeze, generation)
                 freeze.show_all()
                 # push the frozen picture to the compositor right away; the menu
                 # is mapped afterwards, so it still stacks above the freeze
@@ -950,6 +1055,8 @@ def run_session(args):
                 print(f"capture-menu: freeze failed: {exc}", file=sys.stderr)
                 freeze = None
         loop = GLib.MainLoop()
+        if freeze is None:
+            session_no_freeze_ready(generation)
         if _SESSION.get("cancel"):
             session_close()           # second Print came before the menu was up
         win = Menu(args.dry_run, loop)
