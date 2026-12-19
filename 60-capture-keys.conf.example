@@ -1,11 +1,11 @@
 # Capture keys: Print opens the clickable capture menu (icons, hover help,
 # same single-key shortcuts). gsr-ui hotkeys are disabled; gsr-ui-cli drives it.
-# Menu: ~/.config/sway/scripts/capture-menu.py (commands mirror $screenshot_* below).
+# Menu: packaged /usr/bin/capture-menu (commands mirror $screenshot_* below).
 # If the menu ever fails to start, Print falls back to the plain "Capture" mode.
 # Rollback: copy ~/.config/sway/backups/pre-capture-menu-20261109/60-capture-keys.conf
 # back here and run swaymsg reload (older: backups/pre-capture-keys-20261109).
 set $gsr gsr-ui-cli
-set $capture_menu ~/.config/sway/scripts/capture-menu.py
+set $capture_menu /usr/bin/capture-menu
 set $mode_capture "Capture"
 mode $mode_capture {
     $bindsym o mode "default", exec $screenshot_screen

@@ -223,9 +223,12 @@ def acquire_helper_lock(path=None):
     fd = os.open(path or HELPER_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None       # another helper holds it
     except OSError:
         os.close(fd)
-        return None
+        raise             # real error (permissions, ...): do not pretend contention
     _HELPER_LOCK_FD = fd
     return fd
 
@@ -690,6 +693,7 @@ def on_request(srv, source, _cond):
     if _SESSION.get("pending"):
         return True
     _SESSION["pending"] = True
+    _SESSION["pending_generation"] = request_generation()
     # run the session outside this callback, otherwise the socket watch
     # is not dispatched while the menu loop runs and a second Print
     # would only arrive after the menu closed
@@ -697,9 +701,13 @@ def on_request(srv, source, _cond):
     return True
 
 def start_session(req, generation=None):
-    _SESSION["pending"] = False
     if generation is not None and generation != request_generation():
-        return False      # something ended that request before it started
+        # stale: clear "pending" only if it still belongs to this request,
+        # never a newer request queued since
+        if _SESSION.get("pending_generation") == generation:
+            _SESSION["pending"] = False
+        return False
+    _SESSION["pending"] = False
     _SESSION["open"] = True
     _SESSION["cancel"] = False
     # grab right now, before building anything
