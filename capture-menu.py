@@ -31,12 +31,66 @@ process (the compositor removes its surfaces when it exits).
 CAPTURE_MENU_NO_FREEZE=1 disables the freeze (old behaviour).
 """
 import os, sys, signal, subprocess, argparse, json, tempfile, time, threading
+from dataclasses import dataclass
 
 # Fast freeze (2026-12-15b): start the screen grab BEFORE the GTK imports, so
 # grim runs while Python loads GTK. The grab is uncompressed PPM (grim -t ppm),
 # which skips PNG encoding; it is turned into a PNG only later, if a shot is
 # actually taken. If the early grab is not possible, main() grabs as before.
 _PRE = {"proc": None, "path": None, "output": None}
+
+
+# Output identity (2026-12-18): the output a session works on is resolved once,
+# when its grab starts, and pinned as an immutable OutputSnapshot. The grim
+# grab, the freeze overlay's monitor and the slurp crop bounds all use that
+# same snapshot, so a focus change mid-session cannot move the menu to another
+# output. width/height are the layout size (sway "rect"), which the crop uses.
+@dataclass(frozen=True)
+class OutputSnapshot:
+    name: str
+    width: int
+    height: int
+    scale: float
+    x: int = 0
+    y: int = 0
+
+    @classmethod
+    def from_sway(cls, o):
+        """Build a snapshot from one swaymsg get_outputs entry (a copy is fine)."""
+        if isinstance(o, cls):
+            return o
+        rect = o.get("rect") or {}
+        mode = o.get("current_mode") or {}
+        return cls(name=o["name"],
+                   width=int(rect.get("width", mode.get("width", 0))),
+                   height=int(rect.get("height", mode.get("height", 0))),
+                   scale=float(o.get("scale", 1.0) or 1.0),
+                   x=int(rect.get("x", 0)), y=int(rect.get("y", 0)))
+
+    @property
+    def rect(self):
+        return {"x": self.x, "y": self.y, "width": self.width, "height": self.height}
+
+    def __getitem__(self, key):
+        # lets the crop helpers keep using output["name"] / output.get("rect")
+        if key == "rect":
+            return self.rect
+        return getattr(self, key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except AttributeError:
+            return default
+
+
+def pick_focused(outs):
+    """The focused (or first active) output entry from swaymsg data, or None."""
+    active = [o for o in outs if o.get("active", True)]
+    for o in active:
+        if o.get("focused"):
+            return o
+    return active[0] if active else None
 
 
 def _early_toggle_closes():
@@ -54,12 +108,12 @@ def _start_early_grab():
     try:
         outs = json.loads(subprocess.run(["swaymsg", "-t", "get_outputs"], capture_output=True,
                                          text=True, timeout=5).stdout)
-        active = [o for o in outs if o.get("active", True)]
-        out = next((o for o in active if o.get("focused")), active[0] if active else None)
+        out = pick_focused(outs)
         if not out:
             return
+        out = OutputSnapshot.from_sway(out)     # pinned for the whole session
         # frame comes back on a pipe and stays in memory (no temp file)
-        _PRE["proc"] = subprocess.Popen(["grim", "-t", "ppm", "-o", out["name"], "-"],
+        _PRE["proc"] = subprocess.Popen(["grim", "-t", "ppm", "-o", out.name, "-"],
                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         _PRE["output"] = out
     except Exception:
@@ -234,17 +288,22 @@ def acquire_helper_lock(path=None):
 
 
 def focused_output():
-    """The focused (or first active) output dict from swaymsg, or None."""
+    """The focused (or first active) output as an OutputSnapshot, or None."""
     try:
         outs = json.loads(subprocess.run(["swaymsg", "-t", "get_outputs"], capture_output=True,
                                          text=True, timeout=5).stdout)
     except Exception:
         return None
-    active = [o for o in outs if o.get("active", True)]
-    for o in active:
-        if o.get("focused"):
-            return o
-    return active[0] if active else None
+    out = pick_focused(outs)
+    return OutputSnapshot.from_sway(out) if out else None
+
+
+def pin_output():
+    """The output pinned for this session: the early grab's snapshot if the
+    early grab ran, otherwise resolve it now (once). Never re-queried later."""
+    if _PRE["proc"] is not None and _PRE["output"] is not None:
+        return OutputSnapshot.from_sway(_PRE["output"])
+    return focused_output()
 
 
 def ppm_pixbuf(data):
@@ -817,9 +876,9 @@ def run_session(args):
 
     # Freeze: grab the focused output BEFORE any overlay is drawn.
     frozen, output, freeze = None, None, None      # frozen: GdkPixbuf in memory
+    output = pin_output()                          # pinned once for this session
     if not os.environ.get("CAPTURE_MENU_NO_FREEZE"):
         if _PRE["proc"] is not None:
-            output = _PRE["output"]
             try:
                 data, _ = _PRE["proc"].communicate(timeout=10)
                 rc = _PRE["proc"].returncode
@@ -830,10 +889,8 @@ def run_session(args):
             data = None
             if frozen is None:
                 frozen = grab_output(output["name"])
-        else:
-            output = focused_output()
-            if output:
-                frozen = grab_output(output["name"])
+        elif output:
+            frozen = grab_output(output["name"])
 
     win = None
     sess_sig_ids = []
