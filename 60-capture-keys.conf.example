@@ -1,13 +1,28 @@
-# Example keybinding for Sway
-# Place in ~/.config/sway/config.d/60-capture-keys.conf
-# then: swaymsg reload
-
-set $capture_menu capture-menu
-bindsym Print exec $capture_menu || swaymsg mode "Capture"
-
-# Optional fallback mode (define the Capture mode with the same single-key actions)
-# mode "Capture" {
-#   bindsym o exec grimshot copy output
-#   bindsym p exec grimshot copy area
-#   bindsym Escape mode "default"
-# }
+# Capture keys: Print opens the clickable capture menu (icons, hover help,
+# same single-key shortcuts). gsr-ui hotkeys are disabled; gsr-ui-cli drives it.
+# Menu: ~/.config/sway/scripts/capture-menu.py (commands mirror $screenshot_* below).
+# If the menu ever fails to start, Print falls back to the plain "Capture" mode.
+# Rollback: copy ~/.config/sway/backups/pre-capture-menu-20261109/60-capture-keys.conf
+# back here and run swaymsg reload (older: backups/pre-capture-keys-20261109).
+set $gsr gsr-ui-cli
+set $capture_menu ~/.config/sway/scripts/capture-menu.py
+set $mode_capture "Capture"
+mode $mode_capture {
+    $bindsym o mode "default", exec $screenshot_screen
+    $bindsym Shift+o mode "default", exec $screenshot_screen_upload
+    $bindsym p mode "default", exec $screenshot_selection
+    $bindsym Shift+p mode "default", exec $screenshot_selection_upload
+    $bindsym r mode "default", exec $gsr toggle-record
+    $bindsym Shift+r mode "default", exec $gsr toggle-record-region
+    $bindsym w mode "default", exec $gsr toggle-record-window
+    $bindsym space mode "default", exec $gsr toggle-pause
+    $bindsym s mode "default", exec $gsr replay-save
+    $bindsym m mode "default", exec $gsr replay-save-1-min
+    $bindsym Shift+s mode "default", exec $gsr toggle-replay
+    $bindsym g mode "default", exec $gsr toggle-show
+    $bindsym Escape mode "default"
+    $bindsym Return mode "default"
+}
+$unbindsym Print
+$bindsym Print exec $capture_menu || swaymsg mode $mode_capture
+$bindsym $mod+Print exec $gsr replay-save
