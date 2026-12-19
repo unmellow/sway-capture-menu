@@ -29,3 +29,14 @@ The project is being refactored toward a testable session controller with genera
 ## License
 
 MIT
+
+## Behaviour
+
+- **Print** opens the menu. **A second Print while the menu is open closes it** (it does not focus or stack another menu). Escape and clicking outside also close it.
+- A small resident helper (`capture-menu.py --daemon`) stays running after the first use so later presses are fast. Only one helper runs at a time: it holds an exclusive lock on `$XDG_RUNTIME_DIR/capture-menu.lock` for its whole lifetime (released automatically if it exits or crashes). A second helper sees the lock and exits.
+
+## Tests
+
+Headless; they never open a window and use a private runtime directory, so the live helper is not touched.
+
+    python -m pytest -q tests

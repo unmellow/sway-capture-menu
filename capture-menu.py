@@ -206,6 +206,28 @@ tooltip.background, tooltip { background-color: rgba(26,26,26,0.95); color: #d8d
 """
 
 PIDFILE = os.path.join(RUNTIME, "capture-menu.pid")
+HELPER_LOCK = os.path.join(RUNTIME, "capture-menu.lock")
+_HELPER_LOCK_FD = None     # kept open while this process is the helper
+
+
+def acquire_helper_lock(path=None):
+    """Become the one helper, or return None if another process already is.
+
+    An flock on capture-menu.lock, held (fd kept open) for the helper's whole
+    lifetime and released by the kernel when it exits, so a crashed helper
+    never leaves a stale lock. Unlike probe-then-unlink-then-bind on the
+    socket, two helpers starting at the same moment cannot both win.
+    """
+    global _HELPER_LOCK_FD
+    import fcntl
+    fd = os.open(path or HELPER_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    _HELPER_LOCK_FD = fd
+    return fd
 
 
 def focused_output():
@@ -700,6 +722,11 @@ def start_session(req, generation=None):
 
 def daemon_main():
     import socket
+    if acquire_helper_lock() is None:
+        print("capture-menu: helper already running", file=sys.stderr)
+        return 0
+    # We own the lock. A helper from an older version holds no lock: if one
+    # answers on the socket, leave it alone.
     try:
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         probe.settimeout(1)
