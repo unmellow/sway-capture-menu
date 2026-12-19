@@ -472,17 +472,21 @@ class Menu(Gtk.Window):
 
     def refresh_recorder_state(self):
         """Check the recorder in the background; update the pills on the GTK thread."""
+        gen = getattr(self, "generation", None)
+
         def work():
             try:
                 state = recorder_state()
             except Exception:
                 state = (None, None)
-            GLib.idle_add(self.show_recorder_state, *state)
+            GLib.idle_add(self.show_recorder_state, *state, gen)
         threading.Thread(target=work, daemon=True).start()
 
-    def show_recorder_state(self, replay, recording):
+    def show_recorder_state(self, replay, recording, generation=None):
         if self.loop is not None and not self.loop.is_running():
             return False                      # menu already closed
+        if generation is not None and not session_valid(generation):
+            return False                      # belongs to an earlier session
         for c in self.pills.get_children():
             self.pills.remove(c)
         if replay is None:
@@ -605,6 +609,95 @@ def shlex_quote(v):
 _SESSION = {"open": False}
 
 
+# Session generation (2026-12-18): one counter that says which menu session is
+# current. A session takes the next number when it starts (session_begin) and
+# closing it moves the counter on (session_close), so every callback scheduled
+# by that session (recorder status, --close-after, the queued start) carries an
+# old number and does nothing if it arrives late. A second Print while the menu
+# is open still just closes it.
+def session_begin():
+    """Start a new session; returns its generation."""
+    _SESSION["generation"] = _SESSION.get("generation", 0) + 1
+    _SESSION["closed"] = False
+    return _SESSION["generation"]
+
+
+def session_close():
+    """End the current session (if any); its generation becomes stale."""
+    if not _SESSION.get("closed", True):
+        _SESSION["generation"] = _SESSION.get("generation", 0) + 1
+        _SESSION["closed"] = True
+
+
+def session_valid(generation):
+    """True if generation is the current session and it has not closed."""
+    return (generation is not None and generation == _SESSION.get("generation", 0)
+            and not _SESSION.get("closed", True))
+
+
+def request_generation():
+    """Generation a new request is queued under (the last one handed out)."""
+    return _SESSION.get("generation", 0)
+
+
+def on_request(srv, source, _cond):
+    try:
+        conn, _ = srv.accept()
+    except OSError:
+        return True
+    try:
+        conn.settimeout(1)
+        data = conn.recv(4096)
+    except OSError:
+        data = b""
+    finally:
+        conn.close()
+    try:
+        req = json.loads(data.decode() or "{}")
+    except ValueError:
+        req = {}
+    if _SESSION["open"]:
+        # second Print while the menu is open: close it (or cancel it
+        # before it is shown)
+        _SESSION["cancel"] = True
+        session_close()
+        win = _SESSION.get("win")
+        if win is not None:
+            win.close_menu()
+        return True
+    if _SESSION.get("pending"):
+        return True
+    _SESSION["pending"] = True
+    # run the session outside this callback, otherwise the socket watch
+    # is not dispatched while the menu loop runs and a second Print
+    # would only arrive after the menu closed
+    GLib.idle_add(start_session, req, request_generation())
+    return True
+
+def start_session(req, generation=None):
+    _SESSION["pending"] = False
+    if generation is not None and generation != request_generation():
+        return False      # something ended that request before it started
+    _SESSION["open"] = True
+    _SESSION["cancel"] = False
+    # grab right now, before building anything
+    _PRE.update(proc=None, path=None, output=None)
+    _start_early_grab()
+    args = argparse.Namespace(dry_run=bool(req.get("dry_run")), list=False,
+                              close_after=float(req.get("close_after") or 0),
+                              daemon=False, no_daemon=True)
+    try:
+        run_session(args)
+    except Exception as exc:
+        print(f"capture-menu: session failed: {exc}", file=sys.stderr)
+    finally:
+        session_close()
+        _SESSION["open"] = False
+        _SESSION["win"] = None
+        _PRE.update(proc=None, path=None, output=None)
+    return False
+
+
 def daemon_main():
     import socket
     try:
@@ -626,60 +719,7 @@ def daemon_main():
     srv.listen(4)
     srv.setblocking(False)
 
-    def on_request(source, _cond):
-        try:
-            conn, _ = srv.accept()
-        except OSError:
-            return True
-        try:
-            conn.settimeout(1)
-            data = conn.recv(4096)
-        except OSError:
-            data = b""
-        finally:
-            conn.close()
-        try:
-            req = json.loads(data.decode() or "{}")
-        except ValueError:
-            req = {}
-        if _SESSION["open"]:
-            # second Print while the menu is open: close it (or cancel it
-            # before it is shown)
-            _SESSION["cancel"] = True
-            win = _SESSION.get("win")
-            if win is not None:
-                win.close_menu()
-            return True
-        if _SESSION.get("pending"):
-            return True
-        _SESSION["pending"] = True
-        # run the session outside this callback, otherwise the socket watch
-        # is not dispatched while the menu loop runs and a second Print
-        # would only arrive after the menu closed
-        GLib.idle_add(start_session, req)
-        return True
-
-    def start_session(req):
-        _SESSION["pending"] = False
-        _SESSION["open"] = True
-        _SESSION["cancel"] = False
-        # grab right now, before building anything
-        _PRE.update(proc=None, path=None, output=None)
-        _start_early_grab()
-        args = argparse.Namespace(dry_run=bool(req.get("dry_run")), list=False,
-                                  close_after=float(req.get("close_after") or 0),
-                                  daemon=False, no_daemon=True)
-        try:
-            run_session(args)
-        except Exception as exc:
-            print(f"capture-menu: session failed: {exc}", file=sys.stderr)
-        finally:
-            _SESSION["open"] = False
-            _SESSION["win"] = None
-            _PRE.update(proc=None, path=None, output=None)
-        return False
-
-    GLib.io_add_watch(srv.fileno(), GLib.IO_IN, on_request)
+    GLib.io_add_watch(srv.fileno(), GLib.IO_IN, lambda src, cond: on_request(srv, src, cond))
     try:
         gi.require_version("GLibUnix", "2.0")
         from gi.repository import GLibUnix
@@ -738,6 +778,8 @@ def run_session(args):
     with open(PIDFILE, "w") as f:
         f.write(str(os.getpid()))
 
+    generation = session_begin()
+
     # Freeze: grab the focused output BEFORE any overlay is drawn.
     frozen, output, freeze = None, None, None      # frozen: GdkPixbuf in memory
     if not os.environ.get("CAPTURE_MENU_NO_FREEZE"):
@@ -772,9 +814,12 @@ def run_session(args):
                 print(f"capture-menu: freeze failed: {exc}", file=sys.stderr)
                 freeze = None
         loop = GLib.MainLoop()
-        win = Menu(args.dry_run, loop)
-        _SESSION["win"] = win
         if _SESSION.get("cancel"):
+            session_close()           # second Print came before the menu was up
+        win = Menu(args.dry_run, loop)
+        win.generation = generation
+        _SESSION["win"] = win
+        if _SESSION.get("cancel") or not session_valid(generation):
             win.destroy()
             return 0                  # second Print came before the menu was up
         # GLib signal sources (not signal.signal): a Python-level handler
@@ -796,7 +841,11 @@ def run_session(args):
         except (ImportError, ValueError):
             sess_sig_ids.append(GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, win.close_menu))
         if args.close_after:
-            GLib.timeout_add(int(args.close_after * 1000), lambda: win.close_menu() and False)
+            def close_after_timeout(gen=generation, win=win):
+                if session_valid(gen):
+                    win.close_menu()
+                return False
+            GLib.timeout_add(int(args.close_after * 1000), close_after_timeout)
         win.show_all()
         win.refresh_recorder_state()
         if freeze is not None:
@@ -844,6 +893,7 @@ def run_session(args):
             freeze = None
             run_entry(chosen, args.dry_run)
     finally:
+        session_close()
         for sid in sess_sig_ids:
             try:
                 GLib.source_remove(sid)
