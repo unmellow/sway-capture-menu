@@ -126,3 +126,97 @@ def test_run_session_without_freeze_is_ready(cm, monkeypatch):
     except StopHere:
         pass
     assert seen == {"state": "READY", "ready": True}
+
+
+
+# --- fallback timeout ------------------------------------------------------
+
+class FakeTimers:
+    """Records GLib.timeout_add / source_remove instead of running timers."""
+
+    def __init__(self):
+        self.added = []
+        self.removed = []
+        self._next = 100
+
+    def timeout_add(self, ms, fn, *args):
+        self._next += 1
+        self.added.append((self._next, ms, fn, args))
+        return self._next
+
+    def source_remove(self, tid):
+        self.removed.append(tid)
+        return True
+
+
+import pytest
+
+
+@pytest.fixture
+def timers(cm, monkeypatch):
+    ft = FakeTimers()
+    monkeypatch.setattr(cm.GLib, "timeout_add", ft.timeout_add)
+    monkeypatch.setattr(cm.GLib, "source_remove", ft.source_remove)
+    cm._SESSION["present_timeout_id"] = None
+    return ft
+
+
+def test_missing_after_paint_timeout_makes_degraded_ready(cm, timers):
+    gen = cm.session_begin()
+    menu, _ = fake_menu(gen)
+    cm.session_frame_ready(gen)
+    cm.arm_present_timeout(gen)
+    assert len(timers.added) == 1
+    tid, ms, fn, args = timers.added[0]
+    assert 250 <= ms <= 300 and fn is cm.session_present_timeout and args == (gen,)
+    assert not cm.session_ready(gen)
+
+    fn(*args)                                          # timeout fires, no paint
+    assert cm.session_state() == "READY_DEGRADED"
+    assert cm.session_ready(gen)
+    assert cm._SESSION["presented"] is False
+    assert cm._SESSION["presentation_confirmed"] is False
+    assert cm._SESSION["degraded_ready"] is True
+    assert pick(cm, menu) == "shot-screen"
+
+
+def test_after_paint_before_timeout_is_normal_ready(cm, timers):
+    gen = cm.session_begin()
+    cm.session_frame_ready(gen)
+    cm.arm_present_timeout(gen)
+    tid = timers.added[0][0]
+    cm.session_presented(gen)                          # paint arrives in time
+    assert tid in timers.removed                       # timeout cancelled
+    assert cm.session_state() == "READY"
+    assert cm._SESSION["presentation_confirmed"] is True
+    cm.session_present_timeout(gen)                    # if it still fired: harmless
+    assert cm.session_state() == "READY"
+    assert cm._SESSION["degraded_ready"] is False
+
+
+def test_late_after_paint_after_degraded_confirms(cm, timers):
+    gen = cm.session_begin()
+    cm.session_frame_ready(gen)
+    cm.session_present_timeout(gen)
+    assert cm.session_state() == "READY_DEGRADED"
+    cm.session_presented(gen)
+    assert cm.session_state() == "READY"
+    assert cm._SESSION["presentation_confirmed"] is True
+
+
+def test_timeout_after_close_cannot_unlock(cm, timers):
+    gen1 = cm.session_begin()
+    cm.session_frame_ready(gen1)
+    cm.arm_present_timeout(gen1)
+    tid = timers.added[0][0]
+    cm.session_close()
+    assert tid in timers.removed
+    cm.session_present_timeout(gen1)
+    assert cm.session_state() == "CLOSED"
+    assert not cm.session_ready(gen1)
+
+    gen2 = cm.session_begin()
+    cm.session_frame_ready(gen2)
+    cm.session_present_timeout(gen1)                   # old session's timeout
+    assert cm.session_state() == "FRAME_READY"
+    assert not cm.session_ready(gen2)

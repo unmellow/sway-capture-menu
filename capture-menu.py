@@ -750,7 +750,8 @@ def session_begin():
     """Start a new session; returns its generation."""
     _SESSION["generation"] = _SESSION.get("generation", 0) + 1
     _SESSION["closed"] = False
-    _SESSION.update(state="STARTING", frame_ready=False, presented=False, no_freeze=False)
+    _SESSION.update(state="STARTING", frame_ready=False, presented=False, no_freeze=False,
+                    presentation_confirmed=False, degraded_ready=False)
     return _SESSION["generation"]
 
 
@@ -760,6 +761,7 @@ def session_close():
         _SESSION["generation"] = _SESSION.get("generation", 0) + 1
         _SESSION["closed"] = True
         _SESSION["state"] = "CLOSED"
+    cancel_present_timeout()
 
 
 def session_valid(generation):
@@ -787,6 +789,13 @@ def request_generation():
 # without pywayland, so PRESENTED means "GTK painted the frame and flushed it
 # to the compositor", not "the compositor confirmed it is on screen". GTK
 # show()/map() alone is never treated as presentation.
+#
+# If the paint signal never arrives, a bounded fallback timeout
+# (PRESENT_FALLBACK_MS) moves the session to READY_DEGRADED: the menu accepts
+# actions, but presentation_confirmed stays False and degraded_ready is True.
+# The timeout is generation-aware and cancelled when after-paint fires or the
+# session closes.
+PRESENT_FALLBACK_MS = 300
 def _set_state(state):
     _SESSION["state"] = state
 
@@ -811,10 +820,43 @@ def session_presented(generation):
     if not session_valid(generation) or _SESSION.get("no_freeze"):
         return False
     _SESSION["presented"] = True
+    _SESSION["presentation_confirmed"] = True
+    cancel_present_timeout()
     if session_state() in ("STARTING", "FRAME_READY"):
         _set_state("PRESENTED")
+    elif session_state() == "READY_DEGRADED":
+        _set_state("READY")           # paint arrived after the fallback: confirmed now
     _maybe_ready(generation)
     return True
+
+
+def session_present_timeout(generation):
+    """Fallback: paint signal missing for PRESENT_FALLBACK_MS. Degraded-ready."""
+    _SESSION["present_timeout_id"] = None
+    if not session_valid(generation) or _SESSION.get("no_freeze"):
+        return False                  # closed, or belongs to an older session
+    if _SESSION.get("presented") or session_state() in ("READY", "READY_DEGRADED"):
+        return False
+    _SESSION["degraded_ready"] = True
+    _SESSION["presentation_confirmed"] = False
+    _set_state("READY_DEGRADED")
+    return False
+
+
+def arm_present_timeout(generation):
+    cancel_present_timeout()
+    _SESSION["present_timeout_id"] = GLib.timeout_add(
+        PRESENT_FALLBACK_MS, session_present_timeout, generation)
+
+
+def cancel_present_timeout():
+    tid = _SESSION.get("present_timeout_id")
+    if tid is not None:
+        _SESSION["present_timeout_id"] = None
+        try:
+            GLib.source_remove(tid)
+        except Exception:
+            pass
 
 
 def _maybe_ready(generation):
@@ -832,8 +874,9 @@ def session_no_freeze_ready(generation):
 
 
 def session_ready(generation):
-    """True if this generation is the current, open session and READY."""
-    return session_valid(generation) and session_state() == "READY"
+    """True if this generation is the current, open session and READY
+    (or READY_DEGRADED: usable, but presentation was never signalled)."""
+    return session_valid(generation) and session_state() in ("READY", "READY_DEGRADED")
 
 
 def watch_freeze_presented(freeze, generation):
@@ -1047,6 +1090,7 @@ def run_session(args):
                 session_frame_ready(generation)
                 freeze.realize()      # creates the GdkWindow (not mapped yet)
                 watch_freeze_presented(freeze, generation)
+                arm_present_timeout(generation)
                 freeze.show_all()
                 # push the frozen picture to the compositor right away; the menu
                 # is mapped afterwards, so it still stacks above the freeze
